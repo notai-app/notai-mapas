@@ -1,0 +1,45 @@
+# Renews the map files twice a day. Runs only in a PUBLIC repository, where GitHub's standard machines are free.
+# It can write to this repository and to nothing else. There are no secrets.
+name: Renew maps
+
+on:
+  schedule:
+    - cron: '23 5 * * *'
+    - cron: '41 17 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: renew
+  cancel-in-progress: false
+
+jobs:
+  renew:
+    runs-on: ubuntu-latest # a standard machine: larger ones are paid, also in public repositories
+    timeout-minutes: 120
+    steps:
+      - name: Stop if this repository is not public
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" = "false" || { echo "Not public: this would use paid minutes. Stopped."; exit 1; }
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Renew
+        id: renew
+        run: node renew.mjs --dir maps
+      - name: Save what is good
+        if: ${{ !cancelled() && steps.renew.outcome != 'skipped' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git add maps/*.json
+          git diff --cached --quiet && exit 0
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -q -m "Maps $(date -u +%FT%H:%MZ)"
+          git push -q "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:main
