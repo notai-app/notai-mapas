@@ -5,15 +5,29 @@ import { mkdirSync as mkdirSync3, mkdtempSync, readFileSync as readFileSync3, re
 import { tmpdir } from "node:os";
 import { join as join3 } from "node:path";
 
-// stub:place-normalize
-var normalizePlaces = (_city, raw) => raw.elements;
-
 // stub:walk-routes
 var routes = [{ "city": "lisbon", "lat": 38.708, "lon": -9.137 }, { "city": "madrid", "lat": 40.4155, "lon": -3.7074 }, { "city": "london", "lat": 51.5154, "lon": -0.132 }, { "city": "berlin", "lat": 52.5138, "lon": 13.3928 }, { "city": "amsterdam", "lat": 52.3731, "lon": 4.8924 }, { "city": "paris", "lat": 48.8556, "lon": 2.3655 }, { "city": "dublin", "lat": 53.3436, "lon": -6.2609 }, { "city": "copenhagen", "lat": 55.6803, "lon": 12.5877 }, { "city": "stockholm", "lat": 59.3316, "lon": 18.0716 }, { "city": "vienna", "lat": 48.2083, "lon": 16.3726 }];
 function metresApart(a, b) {
   const r = Math.PI / 180, y = (b.lat - a.lat) * r, x = (b.lon - a.lon) * r * Math.cos((a.lat + b.lat) / 2 * r);
   return 6371e3 * Math.hypot(x, y);
 }
+
+// server/place-points.ts
+var points = [
+  { city: "paris", type: "node", id: 9537071717, name: "Bouillon République", amenity: "restaurant", lat: 48.8660094, lon: 2.3646451 },
+  { city: "vienna", type: "node", id: 442585871, name: "7Sternbräu", amenity: "restaurant", lat: 48.2021962, lon: 16.3535215 },
+  { city: "dublin", type: "way", id: 870583668, name: "Nancy Hands", amenity: "pub", lat: 53.3482581, lon: -6.29402775 }
+];
+function pointOf(city, type, id) {
+  return points.find((p) => p.city === city && p.type === type && p.id === id);
+}
+function fitsPoint(city, type, id, t, where) {
+  const p = pointOf(city, type, id);
+  return !!p && t.name === p.name && t.amenity === p.amenity && !t.tourism && metresApart(p, where) <= 30;
+}
+
+// stub:place-normalize
+var normalizePlaces = (_city, raw) => raw.elements;
 
 // stub:util
 import crypto from "node:crypto";
@@ -96,8 +110,10 @@ function checkExtract(city, raw, at) {
     const v = obj(e), tags = v && obj(v.tags), p = v && (v.type === "node" ? v : obj(v.center));
     if (!v || !tags || !p || !["node", "way", "relation"].includes(String(v.type)) || !Number.isSafeInteger(v.id) || Number(v.id) < 1) return no("element");
     if (!only(v, v.type === "node" ? ["type", "id", "lat", "lon", "tags"] : ["type", "id", "center", "tags"]) || Object.keys(tags).some((k) => !TAGS.has(k))) return no("personal");
-    if (typeof p.lat !== "number" || typeof p.lon !== "number" || !(metresApart(centre, { lat: p.lat, lon: p.lon }) <= RADIUS_M)) return no("zone");
-    if (Object.values(tags).some((t) => typeof t !== "string") || !isWanted(tags) || seen.has(v.type + "/" + v.id)) return no("element");
+    if (typeof p.lat !== "number" || typeof p.lon !== "number") return no("zone");
+    const pos = { lat: p.lat, lon: p.lon }, extra = fitsPoint(city, v.type, v.id, tags, pos);
+    if (!extra && !(metresApart(centre, pos) <= RADIUS_M)) return no("zone");
+    if (Object.values(tags).some((t) => typeof t !== "string") || !(extra || isWanted(tags)) || seen.has(v.type + "/" + v.id)) return no("element");
     seen.add(v.type + "/" + v.id);
   }
   const asOf = instant(meta.timestamp_osm_base), made = instant(x.made_at);
@@ -430,7 +446,7 @@ var ExtractError = class extends Error {
 var stop = (why) => {
   throw new ExtractError(why);
 };
-var VALUES = /* @__PURE__ */ new Set(["cafe", "restaurant", "museum", "gallery"]);
+var VALUES = /* @__PURE__ */ new Set(["pub", "cafe", "restaurant", "museum", "gallery"]);
 var iso = (t) => new Date(Math.floor(t / 1e3) * 1e3).toISOString().replace(".000Z", "Z");
 function md5Of(path) {
   const fd = openSync2(path, "r"), h = createHash("md5"), b = Buffer.allocUnsafe(4 * 1024 * 1024);
@@ -471,15 +487,16 @@ function extractCity(path, city, source, md5List, at) {
         if (lon < left) left = lon;
       },
       node: (id, lat, lon, tags) => {
-        if (near({ lat, lon })) {
+        const local = near({ lat, lon });
+        if (local || pointOf(city, "node", id)) {
           const t = tags(TAGS);
-          if (isWanted(t)) elements.push({ type: "node", id, lat, lon, tags: t });
+          if (local && isWanted(t) || fitsPoint(city, "node", id, t, { lat, lon })) elements.push({ type: "node", id, lat, lon, tags: t });
         }
       },
       way: (id, refs, tags, hit) => {
         if (hit) {
           const t = tags(TAGS);
-          if (isWanted(t)) ways.push({ id, refs: refs(), tags: t });
+          if (isWanted(t) || pointOf(city, "way", id)) ways.push({ id, refs: refs(), tags: t });
         }
       },
       relation: (id, members, tags) => {
@@ -531,7 +548,7 @@ function extractCity(path, city, source, md5List, at) {
         if (m.touches) stop(`o extrato está incompleto dentro da zona (way/${w.id})`);
         continue;
       }
-      if (near(m.center)) elements.push({ type: "way", id: w.id, center: m.center, tags: w.tags });
+      if (near(m.center) && isWanted(w.tags) || fitsPoint(city, "way", w.id, w.tags, m.center)) elements.push({ type: "way", id: w.id, center: m.center, tags: w.tags });
     }
     for (const r of relations) {
       const parts = r.members.filter((m2) => m2.type !== "relation");
